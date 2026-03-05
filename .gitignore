@@ -1,0 +1,37 @@
+# BEGIN swamp managed section - DO NOT EDIT
+
+# Local telemetry (not needed for reconstruction)
+.swamp/telemetry/
+
+# Audit command logs (local-only hook data)
+.swamp/audit/
+
+# Encryption keyfile (NEVER commit - allows decrypting secrets)
+.swamp/secrets/keyfile
+
+# Cached extension bundles (regenerated at runtime)
+.swamp/bundles/
+.swamp/vault-bundles/
+
+# Claude Code configuration (managed by swamp)
+.claude/
+# END swamp managed section
+
+# Runtime / generated — not needed for reconstruction
+.swamp/data/
+.swamp/outputs/
+.swamp/definitions-evaluated/
+.swamp/workflow-runs/
+.swamp/workflows-evaluated/
+
+# Upstream extension files — re-pulled via swamp (upstream_extensions.json is the lockfile)
+extensions/models/adam/
+extensions/models/cloud_init_iso.ts
+extensions/models/helm_chart.ts
+extensions/models/k3s.ts
+extensions/models/rancher_kubeconfig.ts
+extensions/models/rancher_openstack.ts
+extensions/models/unraid_vm.ts
+extensions/models/unraid_vm_provision.ts
+extensions/models/vm_provider_openstack.ts
+extensions/models/vm_provider_ssh_virsh.ts

@@ -1,0 +1,10 @@
+[extend]
+# Use gitleaks default ruleset as the base
+useDefault = true
+
+[allowlist]
+description = "Project-level allowlist"
+paths = [
+  # Swamp vault stores encrypted blobs — not real secrets
+  '''.swamp/vault/.*''',
+]

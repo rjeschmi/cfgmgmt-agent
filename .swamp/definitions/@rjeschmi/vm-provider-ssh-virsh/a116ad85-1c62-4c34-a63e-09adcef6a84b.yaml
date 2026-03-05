@@ -1,0 +1,21 @@
+type: '@rjeschmi/vm-provider-ssh-virsh'
+typeVersion: 2026.03.03.1
+id: a116ad85-1c62-4c34-a63e-09adcef6a84b
+name: tower-virsh
+version: 1
+tags: {}
+globalArguments:
+  sshHost: tower
+  sshUser: root
+  domainsDir: /mnt/user/fast/domains
+methods:
+  provision:
+    arguments:
+      name: swamp-agent-01
+      cpus: 4
+      memoryMiB: 2048
+      diskSizeGb: 100
+      ubuntuVersion: "24.04"
+      username: ubuntu
+      sshPublicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILqHFGFHg0RFLKvyzmS6NcbJHnKSITIO1bhUOqPDkcCi rob@Roberts-MacBook-Air.local"
+      managementBridge: br0

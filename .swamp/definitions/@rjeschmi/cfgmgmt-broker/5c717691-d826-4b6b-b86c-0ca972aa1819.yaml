@@ -1,0 +1,13 @@
+type: '@rjeschmi/cfgmgmt-broker'
+typeVersion: 2026.03.04.1
+id: 5c717691-d826-4b6b-b86c-0ca972aa1819
+name: broker-host
+version: 1
+tags: {}
+globalArguments:
+  sshHost: 192.168.89.252
+  sshUser: ubuntu
+  sshPort: 22
+  natsPort: 4222
+  natsMonitorPort: 8222
+methods: {}

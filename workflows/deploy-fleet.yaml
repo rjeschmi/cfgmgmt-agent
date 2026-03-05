@@ -1,0 +1,63 @@
+name: deploy-fleet
+description: |
+  Deploy NATS broker and cfgmgmt-agents across a fleet of nodes,
+  then push manifests and collect initial fleet state.
+
+inputs:
+  properties:
+    nodes:
+      type: array
+      description: List of agent nodes to deploy
+      items:
+        type: object
+        properties:
+          name:
+            type: string
+            description: Node ID (matches cfgmgmt-agent model name, e.g. agent-01)
+          manifest:
+            type: string
+            description: Manifest JSON to push to this node
+        required: [name, manifest]
+    skipBrokerDeploy:
+      type: boolean
+      default: false
+      description: Set true if broker is already running
+  required: [nodes]
+
+steps:
+  - name: deploy-broker
+    description: Install and start NATS server on the broker VM
+    model: broker-host
+    method: deploy
+    condition: ${{ !inputs.skipBrokerDeploy }}
+
+  - name: broker-status
+    description: Verify broker is running and healthy
+    model: broker-host
+    method: status
+    dependsOn: [deploy-broker]
+
+  - name: deploy-agents
+    description: Deploy cfgmgmt-agent to each node
+    dependsOn: [broker-status]
+    forEach:
+      items: ${{ inputs.nodes }}
+    model: cfgmgmt-agent-${{ item.name }}
+    method: deploy
+
+  - name: push-manifests
+    description: Push manifest to each node via NATS
+    dependsOn: [deploy-agents]
+    forEach:
+      items: ${{ inputs.nodes }}
+    model: broker-host
+    method: push-manifest
+    arguments:
+      nodeId: ${{ item.name }}
+      manifest: ${{ item.manifest }}
+
+  - name: collect-state
+    description: Query JetStream for all node states and write to fleetState resources
+    model: broker-host
+    method: get-fleet-state
+    dependsOn: [push-manifests]

@@ -1,0 +1,17 @@
+type: '@rjeschmi/cfgmgmt-agent'
+typeVersion: 2026.03.04.1
+id: 0b9a31c1-8e8b-4e16-81f4-e6d746820b8b
+name: cfgmgmt-agent-swamp-agent-01
+version: 1
+tags: {}
+globalArguments:
+  nodeHost: 192.168.89.252
+  nodeUser: ubuntu
+  nodePort: 22
+  brokerUrl: nats://localhost:4222
+  nodeId: swamp-agent-01
+  nkeyPath: /etc/cfgmgmt-agent/nkey.seed
+  reconcileIntervalSeconds: 300
+  become: true
+  becomeUser: root
+methods: {}
