@@ -181,7 +181,7 @@ Deno.test("file: existing file with matching content is compliant", async () => 
   const { ctx, files } = createMockContext(
     new Map([
       ["stat -c", { stdout: "regular file|root|root|644\n", stderr: "", exitCode: 0 }],
-      ["sha256sum", { stdout: `${hash}  /etc/test\n`, stderr: "", exitCode: 0 }],
+      ["sha256sum", { stdout: `${hash}\n`, stderr: "", exitCode: 0 }],
     ]),
   );
 
@@ -226,7 +226,7 @@ Deno.test("file: fixes ownership drift", async () => {
   const { ctx, calls } = createMockContext(
     new Map([
       ["stat -c", { stdout: "regular file|root|root|644\n", stderr: "", exitCode: 0 }],
-      ["sha256sum", { stdout: `${hash}  /etc/test\n`, stderr: "", exitCode: 0 }],
+      ["sha256sum", { stdout: `${hash}\n`, stderr: "", exitCode: 0 }],
       ["chown", OK],
     ]),
   );
@@ -303,8 +303,8 @@ Deno.test("systemd: writes unit file and daemon-reloads", async () => {
   const { ctx, files } = createMockContext(
     new Map([
       ["systemctl show", { stdout: "LoadState=not-found\nActiveState=inactive\nUnitFileState=bad\n", stderr: "", exitCode: 0 }],
-      // cat returns failure (unit file doesn't exist yet)
-      ["cat /etc/systemd/system/myapp.service", FAIL],
+      // cat returns failure (unit file doesn't exist yet); path is JSON-quoted in the command
+      ["myapp.service", FAIL],
       ["systemctl daemon-reload", OK],
     ]),
   );
