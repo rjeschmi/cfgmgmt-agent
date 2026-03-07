@@ -17,6 +17,12 @@
 .claude/
 # END swamp managed section
 
+# Compiled binaries
+cfgmgmt-agent-linux-amd64
+
+# Model output data
+models/*/outputs/
+
 # Runtime / generated — not needed for reconstruction
 .swamp/data/
 .swamp/outputs/
