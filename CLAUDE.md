@@ -1,3 +1,4 @@
+<!-- BEGIN swamp managed section - DO NOT EDIT -->
 # Project
 
 This repository is managed with [swamp](https://github.com/systeminit/swamp).
@@ -31,3 +32,5 @@ Always start by using the `swamp-model` skill to work with swamp models.
 ## Commands
 
 Use `swamp --help` to see available commands.
+<!-- END swamp managed section -->
+

@@ -4,6 +4,17 @@ id: a116ad85-1c62-4c34-a63e-09adcef6a84b
 name: tower-virsh
 version: 1
 tags: {}
+inputs:
+  properties:
+    vmName:
+      type: string
+      description: VM name / hostname
+    memoryMiB:
+      type: integer
+      default: 2048
+      description: RAM in MiB
+  required:
+    - vmName
 globalArguments:
   sshHost: tower
   sshUser: root
@@ -11,9 +22,9 @@ globalArguments:
 methods:
   provision:
     arguments:
-      name: swamp-agent-01
+      name: ${{ inputs.vmName }}
       cpus: 4
-      memoryMiB: 2048
+      memoryMiB: ${{ inputs.memoryMiB }}
       diskSizeGb: 100
       ubuntuVersion: "24.04"
       username: ubuntu

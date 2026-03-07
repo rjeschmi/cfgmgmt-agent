@@ -356,6 +356,35 @@ WantedBy=multi-user.target
       },
     },
 
+    "push-common": {
+      description: "Publish a common manifest to manifest.fleet.common — all agents merge it as a base layer, with node manifests taking precedence by resource name",
+      arguments: z.object({
+        manifest: z.string().describe("Common manifest JSON string (nodeId field is ignored by agents)"),
+      }),
+      execute: async (args, context) => {
+        const g = context.globalArgs;
+        const client = await connect(g);
+        const so = sudo(g);
+
+        const tmpFile = `/tmp/.swamp-common-manifest-${crypto.randomUUID()}.json`;
+        await writeFileAs(client, tmpFile, args.manifest, so);
+
+        const result = await exec(
+          client,
+          wrapSudo(
+            `nats --server nats://localhost:${g.natsPort} pub manifest.fleet.common "$(cat ${tmpFile})"; rm -f ${tmpFile}`,
+            so,
+          ),
+        );
+
+        if (result.exitCode !== 0) {
+          throw new Error(`Failed to publish common manifest: ${result.stderr}`);
+        }
+
+        return { dataHandles: [] };
+      },
+    },
+
     "get-fleet-state": {
       description: "Query JetStream STATE stream for all nodes, write factory fleetState resources",
       arguments: z.object({}),

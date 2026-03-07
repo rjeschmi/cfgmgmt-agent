@@ -29,7 +29,7 @@ interface AgentConfig {
 }
 
 interface ResourceSpec {
-  kind: "apt" | "file" | "systemd" | "user" | "directory" | "exec";
+  kind: string;
   name: string;
   spec: Record<string, unknown>;
 }
@@ -65,8 +65,9 @@ interface AgentState {
 
 const CONFIG_PATH = "/etc/cfgmgmt-agent/config.json";
 const MANIFEST_PATH = "/var/lib/cfgmgmt-agent/manifest.json";
+const COMMON_MANIFEST_PATH = "/var/lib/cfgmgmt-agent/common-manifest.json";
 const STATE_PATH = "/var/lib/cfgmgmt-agent/state.json";
-const AGENT_VERSION = "2026.03.04.1";
+const AGENT_VERSION = "2026.03.06.2";
 
 // ── Utilities ────────────────────────────────────────────────────────────────
 
@@ -481,6 +482,69 @@ async function handleExec(spec: Record<string, unknown>): Promise<ResourceResult
   };
 }
 
+// ── Manifest Merging ─────────────────────────────────────────────────────────
+
+// Merge common + node resources. Node resources override common by name.
+function mergeManifest(node: Manifest, common: Manifest | null): Manifest {
+  if (!common || common.resources.length === 0) return node;
+  const nodeNames = new Set(node.resources.map((r) => r.name));
+  const base = common.resources.filter((r) => !nodeNames.has(r.name));
+  return { ...node, resources: [...base, ...node.resources] };
+}
+
+// ── Plugin Handler ───────────────────────────────────────────────────────────
+
+const PLUGIN_DIR = "/etc/cfgmgmt-agent/plugins";
+
+// plugin handler — delegate to an executable in PLUGIN_DIR/<kind>
+// Protocol: spec JSON written to stdin, ResourceResult JSON read from stdout
+async function handlePlugin(kind: string, spec: Record<string, unknown>): Promise<ResourceResult | null> {
+  const pluginPath = `${PLUGIN_DIR}/${kind}`;
+  try {
+    await Deno.stat(pluginPath);
+  } catch {
+    return null; // plugin not found
+  }
+
+  const input = JSON.stringify(spec);
+  const proc = new Deno.Command(pluginPath, {
+    stdin: "piped",
+    stdout: "piped",
+    stderr: "piped",
+  });
+  const child = proc.spawn();
+  const writer = child.stdin.getWriter();
+  await writer.write(new TextEncoder().encode(input));
+  await writer.close();
+
+  const out = await child.output();
+  const stdout = new TextDecoder().decode(out.stdout).trim();
+  const stderr = new TextDecoder().decode(out.stderr).trim();
+
+  if (out.code !== 0) {
+    return {
+      kind,
+      name: String(spec.name ?? kind),
+      status: "failed",
+      changes: [],
+      error: stderr || `plugin exited with code ${out.code}`,
+    };
+  }
+
+  try {
+    const result = JSON.parse(stdout) as ResourceResult;
+    return { ...result, kind, name: String(spec.name ?? kind) };
+  } catch {
+    return {
+      kind,
+      name: String(spec.name ?? kind),
+      status: "failed",
+      changes: [],
+      error: `plugin returned invalid JSON: ${stdout}`,
+    };
+  }
+}
+
 // ── Reconcile ────────────────────────────────────────────────────────────────
 
 async function reconcile(
@@ -516,14 +580,17 @@ async function reconcile(
         case "exec":
           result = await handleExec({ name: resource.name, ...resource.spec });
           break;
-        default:
-          result = {
+        default: {
+          const pluginResult = await handlePlugin(resource.kind, { name: resource.name, ...resource.spec });
+          result = pluginResult ?? {
             kind: resource.kind,
             name: resource.name,
             status: "failed",
             changes: [],
-            error: `Unknown resource kind: ${resource.kind}`,
+            error: `Unknown resource kind: ${resource.kind} (no plugin found at ${PLUGIN_DIR}/${resource.kind})`,
           };
+          break;
+        }
       }
       log("info", `    → ${result.status}${result.changes.length > 0 ? ` (${result.changes.join(", ")})` : ""}`);
       results.push(result);
@@ -631,6 +698,12 @@ async function main() {
     log("info", "No manifest on disk — waiting for first delivery");
   }
 
+  // Load common manifest from disk
+  let commonManifest = await readJsonFile<Manifest>(COMMON_MANIFEST_PATH);
+  if (commonManifest) {
+    log("info", `Loaded common manifest version ${commonManifest.manifestVersion} from disk`);
+  }
+
   // Connect to NATS (non-blocking)
   let nc: NatsConnection | null = await connectNats(config);
   let brokerConnected = nc !== null;
@@ -646,7 +719,7 @@ async function main() {
           manifest = received;
           await writeJsonFile(MANIFEST_PATH, manifest);
           log("info", `Manifest v${manifest.manifestVersion} persisted — triggering reconcile`);
-          await reconcile(manifest, config, brokerConnected, conn);
+          await reconcile(mergeManifest(manifest, commonManifest), config, brokerConnected, conn);
         } catch (err) {
           log("error", `Failed to process manifest message: ${err}`);
         }
@@ -659,10 +732,20 @@ async function main() {
         log("info", `Received fleet broadcast on ${msg.subject}`);
         try {
           const received = JSON.parse(new TextDecoder().decode(msg.data)) as Manifest;
-          manifest = received;
-          await writeJsonFile(MANIFEST_PATH, manifest);
-          log("info", `Fleet manifest v${manifest.manifestVersion} persisted — triggering reconcile`);
-          await reconcile(manifest, config, brokerConnected, conn);
+          // manifest.fleet.common updates the shared base; everything else is a broadcast
+          if (msg.subject === "manifest.fleet.common") {
+            commonManifest = received;
+            await writeJsonFile(COMMON_MANIFEST_PATH, commonManifest);
+            log("info", `Common manifest v${commonManifest.manifestVersion} persisted`);
+            if (manifest) {
+              await reconcile(mergeManifest(manifest, commonManifest), config, brokerConnected, conn);
+            }
+          } else {
+            manifest = received;
+            await writeJsonFile(MANIFEST_PATH, manifest);
+            log("info", `Fleet manifest v${manifest.manifestVersion} persisted — triggering reconcile`);
+            await reconcile(mergeManifest(manifest, commonManifest), config, brokerConnected, conn);
+          }
         } catch (err) {
           log("error", `Failed to process fleet manifest: ${err}`);
         }
@@ -711,7 +794,7 @@ async function main() {
 
   // Initial reconcile if manifest available
   if (manifest) {
-    await reconcile(manifest, config, brokerConnected, nc);
+    await reconcile(mergeManifest(manifest, commonManifest), config, brokerConnected, nc);
   }
 
   // Reconciliation timer
@@ -723,7 +806,7 @@ async function main() {
       log("info", "No manifest — skipping scheduled reconcile");
       return;
     }
-    await reconcile(manifest, config, brokerConnected, nc);
+    await reconcile(mergeManifest(manifest, commonManifest), config, brokerConnected, nc);
   }, intervalMs);
 
   // Keep process alive
