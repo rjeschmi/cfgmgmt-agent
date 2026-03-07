@@ -5,6 +5,16 @@ import {
   wrapSudo,
   writeFileAs,
 } from "./adam/cfgmgmt/_lib/ssh.ts";
+import { createSSHContext } from "../../plugins/ssh_context.ts";
+import {
+  aptPlugin,
+  userPlugin,
+  directoryPlugin,
+  filePlugin,
+  systemdPlugin,
+  execPlugin,
+  assertOk,
+} from "../../plugins/mod.ts";
 
 const GlobalArgsSchema = z.object({
   sshHost: z.string().describe("Broker VM hostname or IP"),
@@ -115,62 +125,50 @@ export const model = {
         const g = context.globalArgs;
         const client = await connect(g);
         const so = sudo(g);
+        const ctx = createSSHContext(client, { exec, wrapSudo, writeFileAs }, so);
 
         const NATS_SERVER_VERSION = "v2.10.24";
         const NATS_CLI_VERSION = "0.3.1";
 
-        // Ensure prerequisites are present (gather→detect→apply, same pattern as @adam/cfgmgmt/apt)
-        for (const pkg of ["curl", "unzip"]) {
-          const check = await exec(
-            client,
-            wrapSudo(`dpkg-query -W -f '\${Status}' ${pkg} 2>/dev/null || echo 'not-installed'`, so),
-          );
-          if (!check.stdout.includes("install ok installed")) {
-            const r = await exec(
-              client,
-              wrapSudo(`DEBIAN_FRONTEND=noninteractive apt-get install -y ${pkg}`, so),
-            );
-            if (r.exitCode !== 0) {
-              throw new Error(`Failed to install prerequisite ${pkg}: ${r.stderr}`);
-            }
-          }
+        // 1. Install prerequisites
+        assertOk(await aptPlugin.handle(ctx, {
+          name: "nats-prerequisites",
+          packages: ["curl", "unzip"],
+          ensure: "present",
+        }));
+
+        // 2. Install nats-server binary (skip if already present)
+        const NATS_URL = `https://github.com/nats-io/nats-server/releases/download/${NATS_SERVER_VERSION}/nats-server-${NATS_SERVER_VERSION}-linux-amd64.tar.gz`;
+        assertOk(await execPlugin.handle(ctx, {
+          name: "install-nats-server",
+          command: `curl -sfL '${NATS_URL}' -o /tmp/nats-server.tar.gz && tar -xzf /tmp/nats-server.tar.gz -C /tmp/ && mv /tmp/nats-server-${NATS_SERVER_VERSION}-linux-amd64/nats-server /usr/local/bin/nats-server && chmod +x /usr/local/bin/nats-server && rm -rf /tmp/nats-server.tar.gz /tmp/nats-server-${NATS_SERVER_VERSION}-linux-amd64`,
+          notIf: "test -x /usr/local/bin/nats-server",
+        }));
+
+        // 3. Create nats system user
+        assertOk(await userPlugin.handle(ctx, {
+          name: "nats-user",
+          username: "nats",
+          ensure: "present",
+          system: true,
+          shell: "/sbin/nologin",
+          home: "/var/lib/nats",
+        }));
+
+        // 4. Create directories
+        for (const dir of [
+          { path: "/etc/nats" },
+          { path: "/var/lib/nats", owner: "nats", group: "nats" },
+          { path: "/var/log/nats", owner: "nats", group: "nats" },
+        ]) {
+          assertOk(await directoryPlugin.handle(ctx, {
+            name: dir.path,
+            ensure: "present",
+            ...dir,
+          }));
         }
 
-        // Install nats-server binary if not present
-        const binCheck = await exec(
-          client,
-          wrapSudo("test -x /usr/local/bin/nats-server && /usr/local/bin/nats-server --version 2>/dev/null || echo 'not-installed'", so),
-        );
-        if (binCheck.stdout.includes("not-installed") || binCheck.exitCode !== 0) {
-          const NATS_URL = `https://github.com/nats-io/nats-server/releases/download/${NATS_SERVER_VERSION}/nats-server-${NATS_SERVER_VERSION}-linux-amd64.tar.gz`;
-          const install = await exec(
-            client,
-            wrapSudo(
-              `curl -sfL '${NATS_URL}' -o /tmp/nats-server.tar.gz && tar -xzf /tmp/nats-server.tar.gz -C /tmp/ && mv /tmp/nats-server-${NATS_SERVER_VERSION}-linux-amd64/nats-server /usr/local/bin/nats-server && chmod +x /usr/local/bin/nats-server && rm -rf /tmp/nats-server.tar.gz /tmp/nats-server-${NATS_SERVER_VERSION}-linux-amd64`,
-              so,
-            ),
-          );
-          if (install.exitCode !== 0) {
-            throw new Error(`Failed to install nats-server: ${install.stderr}`);
-          }
-        }
-
-        // Create nats system user if not present (same gather→detect→apply pattern as @adam/cfgmgmt/user)
-        const pwEntry = await exec(
-          client,
-          wrapSudo("getent passwd nats 2>/dev/null || echo NOTFOUND", so),
-        );
-        if (pwEntry.stdout.trim() === "NOTFOUND") {
-          const addUser = await exec(
-            client,
-            wrapSudo("useradd -r -s /sbin/nologin -d /var/lib/nats -M nats", so),
-          );
-          if (addUser.exitCode !== 0) {
-            throw new Error(`Failed to create nats user: ${addUser.stderr}`);
-          }
-        }
-
-        // Write NATS config
+        // 5. Write NATS config
         const natsConfig = `# NATS Server Configuration
 # Managed by swamp cfgmgmt-broker
 
@@ -188,12 +186,17 @@ jetstream {
 log_file: /var/log/nats/nats-server.log
 logtime: true
 `;
-        await exec(client, wrapSudo("mkdir -p /etc/nats /var/lib/nats /var/log/nats", so));
-        await writeFileAs(client, "/etc/nats/nats-server.conf", natsConfig, so);
-        await exec(client, wrapSudo("chown -R nats:nats /var/lib/nats /var/log/nats", so));
-        await exec(client, wrapSudo("chown root:nats /etc/nats/nats-server.conf && chmod 640 /etc/nats/nats-server.conf", so));
+        assertOk(await filePlugin.handle(ctx, {
+          name: "nats-config",
+          path: "/etc/nats/nats-server.conf",
+          content: natsConfig,
+          owner: "root",
+          group: "nats",
+          mode: "640",
+          ensure: "present",
+        }));
 
-        // Write systemd unit running as nats user
+        // 6. Systemd unit + enable
         const unitFile = `[Unit]
 Description=NATS Server
 After=network.target
@@ -211,60 +214,35 @@ Group=nats
 [Install]
 WantedBy=multi-user.target
 `;
-        await writeFileAs(client, "/etc/systemd/system/nats-server.service", unitFile, so);
+        assertOk(await systemdPlugin.handle(ctx, {
+          name: "nats-server",
+          service: "nats-server",
+          unitFile,
+          enabled: true,
+        }));
 
-        // Create JetStream streams for manifest and state
-        const daemonReload = await exec(client, wrapSudo("systemctl daemon-reload", so));
-        if (daemonReload.exitCode !== 0) {
-          throw new Error(`systemctl daemon-reload failed: ${daemonReload.stderr}`);
-        }
-
-        const enable = await exec(
-          client,
-          wrapSudo("systemctl enable nats-server", so),
-        );
-        if (enable.exitCode !== 0) {
-          throw new Error(`systemctl enable failed: ${enable.stderr}`);
-        }
-
-        const start = await exec(
-          client,
-          wrapSudo("systemctl restart nats-server", so),
-        );
-        if (start.exitCode !== 0) {
-          throw new Error(`systemctl restart failed: ${start.stderr}`);
-        }
+        // 7. Restart to ensure latest config is active
+        assertOk(await execPlugin.handle(ctx, {
+          name: "restart-nats-server",
+          command: "systemctl restart nats-server",
+        }));
 
         // Wait for NATS to start
         await new Promise((r) => setTimeout(r, 2000));
 
-        // Install nats CLI if not present (gather→detect→apply)
-        const natsCliCheck = await exec(
-          client,
-          wrapSudo("test -x /usr/local/bin/nats && echo 'installed' || echo 'not-installed'", so),
-        );
-        if (natsCliCheck.stdout.trim() === "not-installed") {
-          const NATS_CLI_URL = `https://github.com/nats-io/natscli/releases/download/v${NATS_CLI_VERSION}/nats-${NATS_CLI_VERSION}-linux-amd64.zip`;
-          const r = await exec(
-            client,
-            wrapSudo(
-              `curl -sfL '${NATS_CLI_URL}' -o /tmp/nats-cli.zip && unzip -o /tmp/nats-cli.zip -d /tmp/nats-cli-extract/ && mv /tmp/nats-cli-extract/nats-${NATS_CLI_VERSION}-linux-amd64/nats /usr/local/bin/nats && chmod +x /usr/local/bin/nats && rm -rf /tmp/nats-cli.zip /tmp/nats-cli-extract`,
-              so,
-            ),
-          );
-          if (r.exitCode !== 0) {
-            throw new Error(`Failed to install nats CLI: ${r.stderr}`);
-          }
-        }
+        // 8. Install nats CLI (skip if already present)
+        const NATS_CLI_URL = `https://github.com/nats-io/natscli/releases/download/v${NATS_CLI_VERSION}/nats-${NATS_CLI_VERSION}-linux-amd64.zip`;
+        assertOk(await execPlugin.handle(ctx, {
+          name: "install-nats-cli",
+          command: `curl -sfL '${NATS_CLI_URL}' -o /tmp/nats-cli.zip && unzip -o /tmp/nats-cli.zip -d /tmp/nats-cli-extract/ && mv /tmp/nats-cli-extract/nats-${NATS_CLI_VERSION}-linux-amd64/nats /usr/local/bin/nats && chmod +x /usr/local/bin/nats && rm -rf /tmp/nats-cli.zip /tmp/nats-cli-extract`,
+          notIf: "test -x /usr/local/bin/nats",
+        }));
 
-        // Create STATE stream for agent state reporting (--defaults suppresses interactive prompts)
-        await exec(
-          client,
-          wrapSudo(
-            `nats --server nats://localhost:${g.natsPort} stream add STATE --subjects 'state.>' --storage file --retention limits --discard old --max-msgs-per-subject 1 --max-age 24h --defaults 2>/dev/null || true`,
-            so,
-          ),
-        );
+        // 9. Create STATE stream for agent state reporting
+        await execPlugin.handle(ctx, {
+          name: "create-state-stream",
+          command: `nats --server nats://localhost:${g.natsPort} stream add STATE --subjects 'state.>' --storage file --retention limits --discard old --max-msgs-per-subject 1 --max-age 24h --defaults 2>/dev/null || true`,
+        });
 
         const handle = await context.writeResource("brokerState", g.sshHost, {
           status: "running",

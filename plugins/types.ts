@@ -45,3 +45,10 @@ export interface ResourcePlugin {
     spec: Record<string, unknown>,
   ): Promise<ResourceResult>;
 }
+
+/** Throw if a plugin result indicates failure */
+export function assertOk(result: ResourceResult): void {
+  if (result.status === "failed") {
+    throw new Error(`${result.kind}/${result.name}: ${result.error}`);
+  }
+}

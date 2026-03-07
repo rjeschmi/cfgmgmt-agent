@@ -14,6 +14,8 @@ export type {
   ResourceResult,
 } from "./types.ts";
 
+export { assertOk } from "./types.ts";
+
 export { aptPlugin } from "./apt.ts";
 export { directoryPlugin } from "./directory.ts";
 export { execPlugin } from "./exec.ts";
