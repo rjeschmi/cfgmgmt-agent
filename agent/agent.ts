@@ -18,6 +18,9 @@
 
 import { connect } from "jsr:@nats-io/transport-deno@3";
 import type { NatsConnection } from "jsr:@nats-io/nats-core@3";
+import { pluginRegistry } from "../plugins/mod.ts";
+import type { ResourceResult } from "../plugins/types.ts";
+import { createLocalContext } from "../plugins/local_context.ts";
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -39,14 +42,6 @@ interface Manifest {
   nodeId: string;
   manifestVersion: string;
   resources: ResourceSpec[];
-}
-
-interface ResourceResult {
-  kind: string;
-  name: string;
-  status: "compliant" | "applied" | "failed" | "skipped";
-  changes: string[];
-  error?: string;
 }
 
 interface AgentState {
@@ -76,29 +71,6 @@ function log(level: string, msg: string, ...args: unknown[]): void {
   console.log(`[${ts}] [${level.toUpperCase()}] ${msg}`, ...args);
 }
 
-async function runCommand(
-  cmd: string,
-  args: string[],
-): Promise<{ stdout: string; stderr: string; exitCode: number }> {
-  const proc = new Deno.Command(cmd, {
-    args,
-    stdout: "piped",
-    stderr: "piped",
-  });
-  const out = await proc.output();
-  return {
-    stdout: new TextDecoder().decode(out.stdout),
-    stderr: new TextDecoder().decode(out.stderr),
-    exitCode: out.code,
-  };
-}
-
-async function sh(
-  command: string,
-): Promise<{ stdout: string; stderr: string; exitCode: number }> {
-  return runCommand("/bin/sh", ["-c", command]);
-}
-
 async function readJsonFile<T>(path: string): Promise<T | null> {
   try {
     const text = await Deno.readTextFile(path);
@@ -114,374 +86,6 @@ async function writeJsonFile(path: string, data: unknown): Promise<void> {
   await Deno.writeTextFile(path, JSON.stringify(data, null, 2));
 }
 
-// ── Resource Handlers ────────────────────────────────────────────────────────
-
-// apt handler — check/apply package installation
-async function handleApt(spec: Record<string, unknown>): Promise<ResourceResult> {
-  const packages = (spec.packages as string[]) ?? [];
-  const ensure = (spec.ensure as string) ?? "present";
-  const changes: string[] = [];
-  const errors: string[] = [];
-
-  for (const pkg of packages) {
-    const check = await sh(
-      `dpkg-query -W -f '\${Status} \${Version}' ${JSON.stringify(pkg)} 2>/dev/null`,
-    );
-    const installed = check.exitCode === 0 &&
-      check.stdout.includes("install ok installed");
-
-    if (ensure === "present" && !installed) {
-      changes.push(`install ${pkg}`);
-      const r = await sh(
-        `DEBIAN_FRONTEND=noninteractive apt-get install -y ${JSON.stringify(pkg)}`,
-      );
-      if (r.exitCode !== 0) errors.push(`apt install ${pkg}: ${r.stderr.trim()}`);
-    } else if (ensure === "absent" && installed) {
-      changes.push(`remove ${pkg}`);
-      const r = await sh(
-        `DEBIAN_FRONTEND=noninteractive apt-get remove -y ${JSON.stringify(pkg)}`,
-      );
-      if (r.exitCode !== 0) errors.push(`apt remove ${pkg}: ${r.stderr.trim()}`);
-    }
-  }
-
-  if (errors.length > 0) {
-    return { kind: "apt", name: String(spec.name ?? "apt"), status: "failed", changes, error: errors.join("; ") };
-  }
-  return {
-    kind: "apt",
-    name: String(spec.name ?? "apt"),
-    status: changes.length > 0 ? "applied" : "compliant",
-    changes,
-  };
-}
-
-// file handler — check/apply file presence, content, owner, mode
-async function handleFile(spec: Record<string, unknown>): Promise<ResourceResult> {
-  const path = spec.path as string;
-  const ensure = (spec.ensure as string) ?? "present";
-  const content = spec.content as string | undefined;
-  const owner = spec.owner as string | undefined;
-  const group = spec.group as string | undefined;
-  const mode = spec.mode as string | undefined;
-  const changes: string[] = [];
-
-  if (ensure === "absent") {
-    const exists = await sh(`test -e ${JSON.stringify(path)}`);
-    if (exists.exitCode === 0) {
-      changes.push("remove file");
-      const r = await sh(`rm -f ${JSON.stringify(path)}`);
-      if (r.exitCode !== 0) {
-        return { kind: "file", name: String(spec.name ?? path), status: "failed", changes, error: r.stderr };
-      }
-    }
-    return { kind: "file", name: String(spec.name ?? path), status: changes.length > 0 ? "applied" : "compliant", changes };
-  }
-
-  // ensure === "present"
-  const statResult = await sh(
-    `stat -c '%F|%U|%G|%a' ${JSON.stringify(path)} 2>/dev/null || echo NOTFOUND`,
-  );
-  const statLine = statResult.stdout.trim();
-  const exists = statLine !== "NOTFOUND";
-
-  if (!exists) {
-    changes.push("create file");
-    const dir = path.substring(0, path.lastIndexOf("/"));
-    if (dir) await sh(`mkdir -p ${JSON.stringify(dir)}`);
-    if (content !== undefined) {
-      await Deno.writeTextFile(path, content);
-    } else {
-      await sh(`touch ${JSON.stringify(path)}`);
-    }
-  } else if (content !== undefined) {
-    // Compare content
-    const hashResult = await sh(
-      `sha256sum ${JSON.stringify(path)} 2>/dev/null | awk '{print $1}'`,
-    );
-    const currentHash = hashResult.stdout.trim();
-    const encoder = new TextEncoder();
-    const desiredHashBuf = await crypto.subtle.digest("SHA-256", encoder.encode(content));
-    const desiredHash = Array.from(new Uint8Array(desiredHashBuf))
-      .map((b) => b.toString(16).padStart(2, "0"))
-      .join("");
-    if (currentHash !== desiredHash) {
-      changes.push("content differs");
-      await Deno.writeTextFile(path, content);
-    }
-  }
-
-  // Apply ownership
-  if (owner || group) {
-    const [fileType, curOwner, curGroup] = statLine !== "NOTFOUND"
-      ? statLine.split("|")
-      : ["", "", ""];
-    const ownerOk = !owner || curOwner === owner;
-    const groupOk = !group || curGroup === group;
-    if (!ownerOk || !groupOk || !exists) {
-      const ownership = group ? `${owner || ""}:${group}` : owner!;
-      changes.push(`chown ${ownership}`);
-      await sh(`chown ${JSON.stringify(ownership)} ${JSON.stringify(path)}`);
-    }
-  }
-
-  // Apply mode
-  if (mode) {
-    const [_ft, _o, _g, curMode] = statLine !== "NOTFOUND"
-      ? statLine.split("|")
-      : ["", "", "", ""];
-    const normalMode = mode.startsWith("0") ? mode : `0${mode}`;
-    const normalCurMode = curMode ? `0${curMode}` : "";
-    if (!exists || normalCurMode !== normalMode) {
-      changes.push(`chmod ${mode}`);
-      await sh(`chmod ${mode} ${JSON.stringify(path)}`);
-    }
-  }
-
-  return {
-    kind: "file",
-    name: String(spec.name ?? path),
-    status: changes.length > 0 ? "applied" : "compliant",
-    changes,
-  };
-}
-
-// systemd handler — check/apply service state
-async function handleSystemd(spec: Record<string, unknown>): Promise<ResourceResult> {
-  const service = spec.service as string;
-  const ensure = spec.ensure as string | undefined;
-  const enabled = spec.enabled as boolean | undefined;
-  const unitFile = spec.unitFile as string | undefined;
-  const changes: string[] = [];
-  const errors: string[] = [];
-
-  // Get current state
-  const showResult = await sh(
-    `systemctl show ${JSON.stringify(service)} --property=LoadState,ActiveState,UnitFileState --no-pager`,
-  );
-  const props = new Map<string, string>();
-  for (const line of showResult.stdout.split("\n")) {
-    const eq = line.indexOf("=");
-    if (eq > 0) props.set(line.slice(0, eq), line.slice(eq + 1).trim());
-  }
-  const active = props.get("ActiveState") ?? "unknown";
-  const unitFileState = props.get("UnitFileState") ?? "unknown";
-
-  // Deploy unit file if provided
-  if (unitFile !== undefined) {
-    const unitPath = service.includes(".")
-      ? `/etc/systemd/system/${service}`
-      : `/etc/systemd/system/${service}.service`;
-    const catResult = await sh(`cat ${JSON.stringify(unitPath)} 2>/dev/null`);
-    if (catResult.exitCode !== 0 || catResult.stdout !== unitFile) {
-      changes.push(catResult.exitCode !== 0 ? "create unit file" : "update unit file");
-      await Deno.writeTextFile(unitPath, unitFile);
-      const r = await sh("systemctl daemon-reload");
-      if (r.exitCode !== 0) errors.push(`daemon-reload: ${r.stderr.trim()}`);
-    }
-  }
-
-  // Enable/disable
-  if (enabled !== undefined) {
-    const isEnabled = unitFileState === "enabled";
-    if (enabled && !isEnabled) {
-      changes.push("enable service");
-      const r = await sh(`systemctl enable ${JSON.stringify(service)}`);
-      if (r.exitCode !== 0) errors.push(`enable: ${r.stderr.trim()}`);
-    } else if (!enabled && isEnabled) {
-      changes.push("disable service");
-      const r = await sh(`systemctl disable ${JSON.stringify(service)}`);
-      if (r.exitCode !== 0) errors.push(`disable: ${r.stderr.trim()}`);
-    }
-  }
-
-  // Start/stop
-  if (ensure !== undefined) {
-    const isActive = active === "active";
-    if (ensure === "running" && !isActive) {
-      changes.push("start service");
-      const r = await sh(`systemctl start ${JSON.stringify(service)}`);
-      if (r.exitCode !== 0) errors.push(`start: ${r.stderr.trim()}`);
-    } else if (ensure === "stopped" && isActive) {
-      changes.push("stop service");
-      const r = await sh(`systemctl stop ${JSON.stringify(service)}`);
-      if (r.exitCode !== 0) errors.push(`stop: ${r.stderr.trim()}`);
-    }
-  }
-
-  if (errors.length > 0) {
-    return { kind: "systemd", name: String(spec.name ?? service), status: "failed", changes, error: errors.join("; ") };
-  }
-  return {
-    kind: "systemd",
-    name: String(spec.name ?? service),
-    status: changes.length > 0 ? "applied" : "compliant",
-    changes,
-  };
-}
-
-// user handler — check/apply system user
-async function handleUser(spec: Record<string, unknown>): Promise<ResourceResult> {
-  const username = spec.username as string;
-  const ensure = (spec.ensure as string) ?? "present";
-  const changes: string[] = [];
-
-  const pw = await sh(
-    `getent passwd ${JSON.stringify(username)} 2>/dev/null || echo NOTFOUND`,
-  );
-  const exists = pw.stdout.trim() !== "NOTFOUND" && pw.stdout.trim() !== "";
-
-  if (ensure === "absent") {
-    if (exists) {
-      changes.push("remove user");
-      const flags = spec.managehome ? "-r" : "";
-      const r = await sh(`userdel ${flags} ${JSON.stringify(username)}`);
-      if (r.exitCode !== 0) {
-        return { kind: "user", name: String(spec.name ?? username), status: "failed", changes, error: r.stderr };
-      }
-    }
-    return {
-      kind: "user",
-      name: String(spec.name ?? username),
-      status: changes.length > 0 ? "applied" : "compliant",
-      changes,
-    };
-  }
-
-  if (!exists) {
-    changes.push("create user");
-    const args: string[] = [];
-    if (spec.uid !== undefined) args.push("-u", String(spec.uid));
-    if (spec.gid !== undefined) args.push("-g", String(spec.gid));
-    if (spec.groups && Array.isArray(spec.groups) && spec.groups.length > 0) {
-      args.push("-G", (spec.groups as string[]).join(","));
-    }
-    if (spec.home) args.push("-d", spec.home as string);
-    if (spec.shell) args.push("-s", spec.shell as string);
-    if (spec.system) args.push("-r");
-    if (spec.managehome) args.push("-m");
-    args.push(username);
-    const r = await sh(`useradd ${args.join(" ")}`);
-    if (r.exitCode !== 0) {
-      return { kind: "user", name: String(spec.name ?? username), status: "failed", changes, error: r.stderr };
-    }
-  }
-
-  return {
-    kind: "user",
-    name: String(spec.name ?? username),
-    status: changes.length > 0 ? "applied" : "compliant",
-    changes,
-  };
-}
-
-// directory handler — check/apply directory presence
-async function handleDirectory(spec: Record<string, unknown>): Promise<ResourceResult> {
-  const path = spec.path as string;
-  const ensure = (spec.ensure as string) ?? "present";
-  const owner = spec.owner as string | undefined;
-  const group = spec.group as string | undefined;
-  const mode = spec.mode as string | undefined;
-  const changes: string[] = [];
-
-  const statResult = await sh(
-    `stat -c '%F|%U|%G|%a' ${JSON.stringify(path)} 2>/dev/null || echo NOTFOUND`,
-  );
-  const statLine = statResult.stdout.trim();
-  const exists = statLine !== "NOTFOUND";
-
-  if (ensure === "absent") {
-    if (exists) {
-      changes.push("remove directory");
-      const r = await sh(`rm -rf ${JSON.stringify(path)}`);
-      if (r.exitCode !== 0) {
-        return { kind: "directory", name: String(spec.name ?? path), status: "failed", changes, error: r.stderr };
-      }
-    }
-    return {
-      kind: "directory",
-      name: String(spec.name ?? path),
-      status: changes.length > 0 ? "applied" : "compliant",
-      changes,
-    };
-  }
-
-  if (!exists) {
-    changes.push("create directory");
-    const r = await sh(`mkdir -p ${JSON.stringify(path)}`);
-    if (r.exitCode !== 0) {
-      return { kind: "directory", name: String(spec.name ?? path), status: "failed", changes, error: r.stderr };
-    }
-  }
-
-  const [_ft, curOwner, curGroup, curMode] = statLine !== "NOTFOUND"
-    ? statLine.split("|")
-    : ["", "", "", ""];
-
-  if (owner || group) {
-    const ownerOk = !owner || curOwner === owner;
-    const groupOk = !group || curGroup === group;
-    if (!ownerOk || !groupOk || !exists) {
-      const ownership = group ? `${owner || ""}:${group}` : owner!;
-      changes.push(`chown ${ownership}`);
-      await sh(`chown ${JSON.stringify(ownership)} ${JSON.stringify(path)}`);
-    }
-  }
-
-  if (mode) {
-    const normalMode = mode.startsWith("0") ? mode : `0${mode}`;
-    const normalCurMode = curMode ? `0${curMode}` : "";
-    if (!exists || normalCurMode !== normalMode) {
-      changes.push(`chmod ${mode}`);
-      await sh(`chmod ${mode} ${JSON.stringify(path)}`);
-    }
-  }
-
-  return {
-    kind: "directory",
-    name: String(spec.name ?? path),
-    status: changes.length > 0 ? "applied" : "compliant",
-    changes,
-  };
-}
-
-// exec handler — run a command with optional guards
-async function handleExec(spec: Record<string, unknown>): Promise<ResourceResult> {
-  const command = spec.command as string;
-  const onlyIf = spec.onlyIf as string | undefined;
-  const notIf = spec.notIf as string | undefined;
-
-  if (onlyIf !== undefined) {
-    const r = await sh(onlyIf);
-    if (r.exitCode !== 0) {
-      return { kind: "exec", name: String(spec.name ?? command), status: "skipped", changes: [] };
-    }
-  }
-  if (notIf !== undefined) {
-    const r = await sh(notIf);
-    if (r.exitCode === 0) {
-      return { kind: "exec", name: String(spec.name ?? command), status: "skipped", changes: [] };
-    }
-  }
-
-  const r = await sh(command);
-  if (r.exitCode !== 0) {
-    return {
-      kind: "exec",
-      name: String(spec.name ?? command),
-      status: "failed",
-      changes: [`exec: ${command}`],
-      error: r.stderr.trim() || `exit code ${r.exitCode}`,
-    };
-  }
-  return {
-    kind: "exec",
-    name: String(spec.name ?? command),
-    status: "applied",
-    changes: [`exec: ${command}`],
-  };
-}
-
 // ── Manifest Merging ─────────────────────────────────────────────────────────
 
 // Merge common + node resources. Node resources override common by name.
@@ -492,60 +96,11 @@ function mergeManifest(node: Manifest, common: Manifest | null): Manifest {
   return { ...node, resources: [...base, ...node.resources] };
 }
 
-// ── Plugin Handler ───────────────────────────────────────────────────────────
-
-const PLUGIN_DIR = "/etc/cfgmgmt-agent/plugins";
-
-// plugin handler — delegate to an executable in PLUGIN_DIR/<kind>
-// Protocol: spec JSON written to stdin, ResourceResult JSON read from stdout
-async function handlePlugin(kind: string, spec: Record<string, unknown>): Promise<ResourceResult | null> {
-  const pluginPath = `${PLUGIN_DIR}/${kind}`;
-  try {
-    await Deno.stat(pluginPath);
-  } catch {
-    return null; // plugin not found
-  }
-
-  const input = JSON.stringify(spec);
-  const proc = new Deno.Command(pluginPath, {
-    stdin: "piped",
-    stdout: "piped",
-    stderr: "piped",
-  });
-  const child = proc.spawn();
-  const writer = child.stdin.getWriter();
-  await writer.write(new TextEncoder().encode(input));
-  await writer.close();
-
-  const out = await child.output();
-  const stdout = new TextDecoder().decode(out.stdout).trim();
-  const stderr = new TextDecoder().decode(out.stderr).trim();
-
-  if (out.code !== 0) {
-    return {
-      kind,
-      name: String(spec.name ?? kind),
-      status: "failed",
-      changes: [],
-      error: stderr || `plugin exited with code ${out.code}`,
-    };
-  }
-
-  try {
-    const result = JSON.parse(stdout) as ResourceResult;
-    return { ...result, kind, name: String(spec.name ?? kind) };
-  } catch {
-    return {
-      kind,
-      name: String(spec.name ?? kind),
-      status: "failed",
-      changes: [],
-      error: `plugin returned invalid JSON: ${stdout}`,
-    };
-  }
-}
 
 // ── Reconcile ────────────────────────────────────────────────────────────────
+
+// Create the local execution context once (used for all reconcile cycles)
+const ctx = createLocalContext();
 
 async function reconcile(
   manifest: Manifest,
@@ -560,37 +115,18 @@ async function reconcile(
   for (const resource of manifest.resources) {
     log("info", `  [${resource.kind}] ${resource.name}`);
     try {
+      const plugin = pluginRegistry.get(resource.kind);
       let result: ResourceResult;
-      switch (resource.kind) {
-        case "apt":
-          result = await handleApt({ name: resource.name, ...resource.spec });
-          break;
-        case "file":
-          result = await handleFile({ name: resource.name, ...resource.spec });
-          break;
-        case "systemd":
-          result = await handleSystemd({ name: resource.name, ...resource.spec });
-          break;
-        case "user":
-          result = await handleUser({ name: resource.name, ...resource.spec });
-          break;
-        case "directory":
-          result = await handleDirectory({ name: resource.name, ...resource.spec });
-          break;
-        case "exec":
-          result = await handleExec({ name: resource.name, ...resource.spec });
-          break;
-        default: {
-          const pluginResult = await handlePlugin(resource.kind, { name: resource.name, ...resource.spec });
-          result = pluginResult ?? {
-            kind: resource.kind,
-            name: resource.name,
-            status: "failed",
-            changes: [],
-            error: `Unknown resource kind: ${resource.kind} (no plugin found at ${PLUGIN_DIR}/${resource.kind})`,
-          };
-          break;
-        }
+      if (plugin) {
+        result = await plugin.handle(ctx, { name: resource.name, ...resource.spec });
+      } else {
+        result = {
+          kind: resource.kind,
+          name: resource.name,
+          status: "failed",
+          changes: [],
+          error: `Unknown resource kind: ${resource.kind}`,
+        };
       }
       log("info", `    → ${result.status}${result.changes.length > 0 ? ` (${result.changes.join(", ")})` : ""}`);
       results.push(result);
