@@ -1,0 +1,67 @@
+#!/bin/bash
+# cfgmgmt-agent plugin: nginx
+#
+# Manages nginx installation and basic config.
+#
+# Spec fields:
+#   ensure   - "present" (default) or "absent"
+#   config   - optional nginx.conf content (string)
+#
+# Usage in manifest:
+#   {
+#     "kind": "nginx",
+#     "name": "webserver",
+#     "spec": {
+#       "ensure": "present",
+#       "config": "events {}\nhttp { server { listen 80; } }\n"
+#     }
+#   }
+
+set -euo pipefail
+
+input=$(cat)
+ensure=$(echo "$input" | python3 -c "import sys,json; print(json.load(sys.stdin).get('ensure','present'))")
+config=$(echo "$input" | python3 -c "import sys,json; print(json.load(sys.stdin).get('config',''))" 2>/dev/null || true)
+
+changes=()
+status="compliant"
+
+if [ "$ensure" = "absent" ]; then
+  if dpkg-query -W -f='${Status}' nginx 2>/dev/null | grep -q "install ok installed"; then
+    apt-get remove -y nginx nginx-common >/dev/null 2>&1
+    changes+=("removed nginx")
+    status="applied"
+  fi
+  printf '{"status":"%s","changes":[%s]}\n' \
+    "$status" \
+    "$(printf '"%s",' "${changes[@]:-}" | sed 's/,$//')"
+  exit 0
+fi
+
+# ensure = present
+if ! dpkg-query -W -f='${Status}' nginx 2>/dev/null | grep -q "install ok installed"; then
+  DEBIAN_FRONTEND=noninteractive apt-get install -y nginx >/dev/null 2>&1
+  changes+=("installed nginx")
+  status="applied"
+fi
+
+if [ -n "$config" ]; then
+  current_hash=$(sha256sum /etc/nginx/nginx.conf 2>/dev/null | awk '{print $1}' || echo "")
+  desired_hash=$(echo "$config" | sha256sum | awk '{print $1}')
+  if [ "$current_hash" != "$desired_hash" ]; then
+    echo "$config" > /etc/nginx/nginx.conf
+    nginx -t >/dev/null 2>&1 || { echo '{"status":"failed","changes":[],"error":"nginx config test failed"}'; exit 0; }
+    systemctl reload nginx >/dev/null 2>&1 || systemctl start nginx >/dev/null 2>&1
+    changes+=("updated nginx.conf")
+    status="applied"
+  fi
+fi
+
+if ! systemctl is-active --quiet nginx; then
+  systemctl start nginx >/dev/null 2>&1
+  changes+=("started nginx")
+  status="applied"
+fi
+
+changes_json=$(printf '"%s",' "${changes[@]:-}" | sed 's/,$//')
+printf '{"status":"%s","changes":[%s]}\n' "$status" "$changes_json"

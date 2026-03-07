@@ -1,0 +1,13 @@
+type: '@rjeschmi/cfgmgmt-artifact-server'
+typeVersion: 2026.03.06.1
+id: 8f54dddf-98ad-4aa4-a996-98bea3cd4c56
+name: artifact-server
+version: 1
+tags: {}
+globalArguments:
+  sshHost: 192.168.89.252
+  sshUser: ubuntu
+  sshPort: 22
+  artifactsDir: /var/lib/cfgmgmt-artifacts
+  servePort: 8080
+methods: {}

@@ -1,0 +1,243 @@
+#!/bin/bash
+# cfgmgmt-agent plugin: host-facts
+#
+# Gathers system facts and writes them to /var/lib/cfgmgmt-agent/facts.json.
+# Reports "applied" when facts change, "compliant" when unchanged.
+#
+# Facts collected:
+#   hostname, fqdn, os_id, os_version, os_pretty_name, arch, kernel,
+#   cpu_count, cpu_model, memory_total_mb, memory_available_mb,
+#   disk (per-mount: device, mount, total_gb, used_gb, free_gb, use_pct),
+#   interfaces (per-NIC: name, mac, ipv4, ipv6),
+#   uptime_seconds, load_1m, load_5m, load_15m,
+#   package_managers, gathered_at
+#
+# Usage in manifest:
+#   {
+#     "kind": "host-facts",
+#     "name": "facts",
+#     "spec": {}
+#   }
+
+set -euo pipefail
+
+FACTS_PATH="/var/lib/cfgmgmt-agent/facts.json"
+
+gather_facts() {
+python3 - <<'PYEOF'
+import json, subprocess, os, re, socket, time
+from datetime import datetime, timezone
+
+def run(cmd):
+    try:
+        r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=5)
+        return r.stdout.strip()
+    except Exception:
+        return ""
+
+# Hostname / FQDN
+hostname = run("hostname -s") or run("hostname") or "unknown"
+try:
+    fqdn = socket.getfqdn()
+except Exception:
+    fqdn = hostname
+
+# OS release
+os_release = {}
+try:
+    with open("/etc/os-release") as f:
+        for line in f:
+            line = line.strip()
+            if "=" in line:
+                k, _, v = line.partition("=")
+                os_release[k] = v.strip('"')
+except Exception:
+    pass
+
+os_id       = os_release.get("ID", "unknown")
+os_version  = os_release.get("VERSION_ID", "unknown")
+os_pretty   = os_release.get("PRETTY_NAME", f"{os_id} {os_version}")
+
+# Kernel / arch
+uname = run("uname -srm").split()
+kernel = uname[1] if len(uname) > 1 else (uname[0] if uname else "unknown")
+arch   = uname[2] if len(uname) > 2 else "unknown"
+
+# CPU
+cpu_count = 0
+cpu_model = "unknown"
+try:
+    with open("/proc/cpuinfo") as f:
+        for line in f:
+            if line.startswith("processor"):
+                cpu_count += 1
+            elif line.startswith("model name") and cpu_model == "unknown":
+                cpu_model = line.partition(":")[2].strip()
+except Exception:
+    pass
+if cpu_count == 0:
+    try:
+        cpu_count = int(run("nproc"))
+    except Exception:
+        cpu_count = 1
+
+# Memory (from /proc/meminfo, values in kB)
+mem = {}
+try:
+    with open("/proc/meminfo") as f:
+        for line in f:
+            k, _, v = line.partition(":")
+            mem[k.strip()] = int(v.strip().split()[0])  # kB
+except Exception:
+    pass
+mem_total_mb     = round(mem.get("MemTotal", 0) / 1024)
+mem_available_mb = round(mem.get("MemAvailable", 0) / 1024)
+
+# Disk (real filesystems only)
+disk = []
+try:
+    df_out = run("df -B1 --output=source,target,fstype,size,used,avail,pcent -x tmpfs -x devtmpfs -x squashfs -x overlay 2>/dev/null")
+    lines = df_out.splitlines()
+    for line in lines[1:]:
+        parts = line.split()
+        if len(parts) < 7:
+            continue
+        device, mount, fstype, size, used, avail, pcent = parts[0], parts[1], parts[2], int(parts[3]), int(parts[4]), int(parts[5]), parts[6].rstrip("%")
+        disk.append({
+            "device": device,
+            "mount": mount,
+            "fstype": fstype,
+            "total_gb": round(size / 1e9, 2),
+            "used_gb":  round(used / 1e9, 2),
+            "free_gb":  round(avail / 1e9, 2),
+            "use_pct":  int(pcent),
+        })
+except Exception:
+    pass
+
+# Network interfaces
+interfaces = []
+try:
+    import ipaddress
+    # Use 'ip -j addr' for structured output (available on Ubuntu 18.04+)
+    ip_json = run("ip -j addr 2>/dev/null")
+    if ip_json:
+        ifaces = json.loads(ip_json)
+        for iface in ifaces:
+            name = iface.get("ifname", "")
+            if name in ("lo",):
+                continue
+            mac = iface.get("address", "")
+            ipv4 = []
+            ipv6 = []
+            for addr in iface.get("addr_info", []):
+                family = addr.get("family", "")
+                local  = addr.get("local", "")
+                prefix = addr.get("prefixlen", "")
+                if family == "inet":
+                    ipv4.append(f"{local}/{prefix}")
+                elif family == "inet6" and not local.startswith("fe80"):
+                    ipv6.append(f"{local}/{prefix}")
+            interfaces.append({"name": name, "mac": mac, "ipv4": ipv4, "ipv6": ipv6})
+except Exception:
+    pass
+
+# Uptime + load
+uptime_seconds = 0
+load_1m = load_5m = load_15m = 0.0
+try:
+    with open("/proc/uptime") as f:
+        uptime_seconds = int(float(f.read().split()[0]))
+except Exception:
+    pass
+try:
+    with open("/proc/loadavg") as f:
+        parts = f.read().split()
+        load_1m, load_5m, load_15m = float(parts[0]), float(parts[1]), float(parts[2])
+except Exception:
+    pass
+
+# Package managers
+pm_probes = [("apt","apt-get"),("dnf","dnf"),("yum","yum"),("pacman","pacman"),
+             ("apk","apk"),("zypper","zypper"),("homebrew","brew"),("nix","nix-env")]
+package_managers = [name for name, bin in pm_probes if run(f"command -v {bin} 2>/dev/null")]
+
+facts = {
+    "hostname":          hostname,
+    "fqdn":              fqdn,
+    "os_id":             os_id,
+    "os_version":        os_version,
+    "os_pretty_name":    os_pretty,
+    "arch":              arch,
+    "kernel":            kernel,
+    "cpu_count":         cpu_count,
+    "cpu_model":         cpu_model,
+    "memory_total_mb":   mem_total_mb,
+    "memory_available_mb": mem_available_mb,
+    "disk":              disk,
+    "interfaces":        interfaces,
+    "uptime_seconds":    uptime_seconds,
+    "load_1m":           load_1m,
+    "load_5m":           load_5m,
+    "load_15m":          load_15m,
+    "package_managers":  package_managers,
+    "gathered_at":       datetime.now(timezone.utc).isoformat(),
+}
+print(json.dumps(facts, indent=2))
+PYEOF
+}
+
+# Gather current facts
+current_facts=$(gather_facts)
+
+if [ -z "$current_facts" ]; then
+  echo '{"status":"failed","changes":[],"error":"failed to gather facts"}'
+  exit 0
+fi
+
+# Compare against stored facts (excluding gathered_at for diff)
+changed=false
+if [ -f "$FACTS_PATH" ]; then
+  old_hash=$(python3 -c "
+import json, sys, hashlib
+d = json.load(open('$FACTS_PATH'))
+d.pop('gathered_at', None)
+print(hashlib.sha256(json.dumps(d, sort_keys=True).encode()).hexdigest())
+" 2>/dev/null || echo "")
+
+  new_hash=$(echo "$current_facts" | python3 -c "
+import json, sys, hashlib
+d = json.load(sys.stdin)
+d.pop('gathered_at', None)
+print(hashlib.sha256(json.dumps(d, sort_keys=True).encode()).hexdigest())
+" 2>/dev/null || echo "changed")
+
+  if [ "$old_hash" != "$new_hash" ]; then
+    changed=true
+  fi
+else
+  changed=true
+fi
+
+if [ "$changed" = "true" ]; then
+  mkdir -p "$(dirname "$FACTS_PATH")"
+  echo "$current_facts" > "$FACTS_PATH"
+  # Build a concise summary for the changes array
+  summary=$(echo "$current_facts" | python3 -c "
+import json, sys
+d = json.load(sys.stdin)
+mem_gb = round(d['memory_total_mb'] / 1024, 1)
+disk_total = sum(x['total_gb'] for x in d['disk'] if x['mount'] == '/')
+ips = [ip for iface in d['interfaces'] for ip in iface['ipv4']]
+print(json.dumps([
+  f\"{d['os_pretty_name']} {d['arch']}\",
+  f\"kernel {d['kernel']}\",
+  f\"{d['cpu_count']} CPU ({d['cpu_model']})\",
+  f\"{mem_gb}GB RAM, {round(disk_total,1)}GB root disk\",
+  f\"interfaces: {', '.join(i['name'] + '=' + (i['ipv4'][0].split('/')[0] if i['ipv4'] else 'no-ip') for i in d['interfaces'])}\",
+]))
+")
+  echo "{\"status\":\"applied\",\"changes\":$summary}"
+else
+  echo '{"status":"compliant","changes":[]}'
+fi

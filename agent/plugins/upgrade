@@ -1,0 +1,75 @@
+#!/bin/bash
+# cfgmgmt-agent plugin: upgrade
+#
+# Downloads a versioned agent binary from the artifact server and upgrades
+# the running agent if the version differs from what is currently installed.
+#
+# Uses systemd-run to schedule the restart outside the service cgroup so the
+# plugin is not killed when systemd stops the service for the binary swap.
+#
+# Spec fields:
+#   artifact_url  - Full URL to the binary (required)
+#   version       - Desired version string (required)
+#   binary_path   - Where to install the binary (default: /usr/local/bin/cfgmgmt-agent)
+#   service       - Systemd service to restart (default: cfgmgmt-agent)
+#
+# Usage in manifest:
+#   {
+#     "kind": "upgrade",
+#     "name": "agent-upgrade",
+#     "spec": {
+#       "artifact_url": "http://192.168.89.252:8080/cfgmgmt-agent/2026.03.06.2/cfgmgmt-agent-linux-amd64",
+#       "version": "2026.03.06.2"
+#     }
+#   }
+
+set -euo pipefail
+
+input=$(cat)
+
+artifact_url=$(echo "$input" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('artifact_url',''))")
+desired_version=$(echo "$input" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('version',''))")
+binary_path=$(echo "$input" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('binary_path','/usr/local/bin/cfgmgmt-agent'))")
+service=$(echo "$input" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('service','cfgmgmt-agent'))")
+
+if [ -z "$artifact_url" ] || [ -z "$desired_version" ]; then
+  echo '{"status":"failed","changes":[],"error":"artifact_url and version are required"}'
+  exit 0
+fi
+
+# Check current version
+current_version=$("$binary_path" --version 2>/dev/null || echo "")
+
+if [ "$current_version" = "$desired_version" ]; then
+  echo '{"status":"compliant","changes":[]}'
+  exit 0
+fi
+
+# Download to a temp file
+tmp_path=$(mktemp /tmp/cfgmgmt-agent-upgrade-XXXXXX)
+
+if ! curl -sfL "$artifact_url" -o "$tmp_path"; then
+  rm -f "$tmp_path"
+  echo "{\"status\":\"failed\",\"changes\":[],\"error\":\"failed to download $artifact_url\"}"
+  exit 0
+fi
+
+chmod +x "$tmp_path"
+
+# Verify version before swapping
+downloaded_version=$("$tmp_path" --version 2>/dev/null || echo "")
+if [ -n "$desired_version" ] && [ "$downloaded_version" != "$desired_version" ]; then
+  rm -f "$tmp_path"
+  echo "{\"status\":\"failed\",\"changes\":[],\"error\":\"downloaded binary reports version '$downloaded_version', expected '$desired_version'\"}"
+  exit 0
+fi
+
+# Swap binary in place (atomic on same filesystem)
+mv "$tmp_path" "$binary_path"
+
+# Schedule restart outside the service cgroup using systemd-run so we are not
+# killed by systemd when it stops the service. The --on-active=1 creates a
+# transient timer that fires 1s after this exits.
+systemd-run --on-active=1 systemctl restart "$service"
+
+echo "{\"status\":\"applied\",\"changes\":[\"upgraded $service: $current_version -> $desired_version (restart scheduled)\"]}"
